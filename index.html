@@ -13,6 +13,10 @@
   button { font: inherit; color: inherit; border: 1px solid var(--line); background: var(--panel); border-radius: 14px; min-height: 52px; padding: 0 14px; font-weight: 600; cursor: pointer; }
   button.primary { background: var(--green); color: var(--bg); border: none; font-weight: 700; }
   button.danger { color: var(--red); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .turnUndo { align-self: center; min-height: 44px; }
+  .historyMatch + .historyMatch { border-top: 1px solid var(--line); padding-top: 10px; }
+  .historyMatch { overflow-wrap: anywhere; }
   .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; }
   .top .title { font-weight: 700; font-size: 18px; }
   .top .actions { display: flex; gap: 8px; }
@@ -44,7 +48,9 @@
   .panel h2 { margin: 0; font-size: 18px; }
   .panel p { margin: 0; color: var(--muted); font-size: 15px; line-height: 1.4; }
   label { font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  select, input[type=number] { font: inherit; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 10px; min-height: 44px; padding: 0 10px; }
+  select, input[type=number], input[type=text] { font: inherit; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 10px; min-height: 44px; padding: 0 10px; }
+  input[type=text] { min-width: 0; width: min(58%, 240px); }
+  label[hidden] { display: none; }
   .overlay { position: fixed; inset: 0; background: rgba(5,8,7,0.92); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 10; }
   .overlay.show { display: flex; }
   .sheet { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 14px; width: 100%; max-width: 520px; display: flex; flex-direction: column; gap: 10px; }
@@ -80,6 +86,7 @@
     <button type="button" id="btnUndo">Cofnij</button>
     <button type="button" class="primary" id="btnNext">Następny</button>
   </div>
+  <button class="turnUndo" type="button" id="btnUndoTurn" hidden>Cofnij zatwierdzoną turę</button>
   <div class="status" id="status">Ładowanie…</div>
   <div id="camSlot"></div>
 </section>
@@ -117,9 +124,15 @@
     <label>Start od
       <select id="selStart"><option>501</option><option>301</option><option>701</option></select>
     </label>
+    <label>Imię gracza 1 <input id="name1" type="text" maxlength="24" placeholder="Gracz 1"></label>
+    <label id="name2Row" hidden>Imię gracza 2 <input id="name2" type="text" maxlength="24" placeholder="Gracz 2"></label>
     <label>Głos <select id="selVoice"><option value="1">włączony</option><option value="0">wyłączony</option></select></label>
     <button type="button" class="primary" id="btnNewGame">Nowa gra</button>
+    <p>Imiona, liczba graczy i wynik początkowy obowiązują od nowej gry.</p>
+    <button type="button" id="btnFinishMatch">Zakończ i zapisz mecz</button>
+    <p id="finishInfo" role="status"></p>
   </div>
+  <div class="panel" id="matchHistory" aria-label="Historia meczów"></div>
   <button type="button" id="btnBack2">Wróć do gry</button>
 </section>
 
@@ -268,7 +281,7 @@ function checkout(rem, darts) {
 const $ = id => document.getElementById(id);
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
 };
 const S = {
   H: store.get('dart.H', null),          // wideo px -> tarcza (0..1)
@@ -279,31 +292,57 @@ const S = {
   session: null, running: false,
   baseline: [], pending: [], lastDets: [], emptyCount: 0,
   manualCal: null, editIdx: -1, mult: 1,
-  cameraNeedsClear: false, clearFrames: 0
+  cameraNeedsClear: false, clearFrames: 0, previousTurn: null
 };
 
 const GAME_KEY = 'dart.game.v1';
-function saveGame() {
+const HISTORY_KEY = 'dart.history.v1';
+const HISTORY_LIMIT = 30;
+const bounded = (n, min, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(n) && n >= min && n <= max;
+const cleanName = (name, i) => (typeof name === 'string' ? name.trim().slice(0, 24) : '') || 'Gracz ' + (i + 1);
+
+function snapshotGame() {
   const { startScore, players, cur, turnStart, turn } = S;
-  store.set(GAME_KEY, { startScore, players, cur, turnStart, turn: turn.map(({ mult, num }) => ({ mult, num })) });
+  return { startScore, players: players.map(p => ({ ...p })), cur, turnStart,
+    turn: turn.map(({ mult, num }) => ({ mult, num })) };
+}
+function saveGame() {
+  store.set(GAME_KEY, { ...snapshotGame(), previousTurn: S.previousTurn });
+}
+function validGame(g) {
+  return Boolean(g && [301, 501, 701].includes(g.startScore) && Array.isArray(g.players) &&
+    [1, 2].includes(g.players.length) && bounded(g.cur, 0, g.players.length - 1) &&
+    bounded(g.turnStart, 2, g.startScore) && Array.isArray(g.turn) && g.turn.length <= 3 &&
+    g.players.every((p, i) => p && bounded(p.rem, 0, g.startScore) && p.rem !== 1 &&
+      (i === g.cur || p.rem >= 2) && bounded(p.scored, 0) && bounded(p.darts, 0) && bounded(p.legs, 0)) &&
+    g.turn.every(d => d && ((d.num === 0 && d.mult === 0) ||
+      (bounded(d.num, 1, 20) && bounded(d.mult, 1, 3)) ||
+      (d.num === 25 && bounded(d.mult, 1, 2)))));
+}
+function applySnapshot(g) {
+  S.startScore = g.startScore; S.cur = g.cur; S.turnStart = g.turnStart;
+  S.players = g.players.map(({ name, rem, scored, darts, legs, best }, i) => ({
+    name: cleanName(name, i), rem, scored, darts, legs, best: bounded(best, 0, 180) ? best : 0
+  }));
+  S.turn = g.turn.map(({ mult, num }) => ({ ...manualScore(mult, num), x: null, y: null }));
+}
+function syncPlayerFields() {
+  $('selPlayers').value = String(S.players.length); $('selStart').value = String(S.startScore);
+  $('name1').value = S.players[0].name; $('name2').value = S.players[1]?.name || '';
+  $('name2Row').hidden = S.players.length < 2;
 }
 function restoreGame() {
   const g = store.get(GAME_KEY, null);
-  const bounded = (n, min, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(n) && n >= min && n <= max;
-  if (!g || ![301, 501, 701].includes(g.startScore) || !Array.isArray(g.players) ||
-      ![1, 2].includes(g.players.length) || !bounded(g.cur, 0, g.players.length - 1) ||
-      !bounded(g.turnStart, 2, g.startScore) || !Array.isArray(g.turn) || g.turn.length > 3 ||
-      !g.players.every((p, i) => p && bounded(p.rem, 0, g.startScore) && p.rem !== 1 &&
-        (i === g.cur || p.rem >= 2) && bounded(p.scored, 0) && bounded(p.darts, 0) && bounded(p.legs, 0)) ||
-      !g.turn.every(d => d && ((d.num === 0 && d.mult === 0) ||
-        (bounded(d.num, 1, 20) && bounded(d.mult, 1, 3)) ||
-        (d.num === 25 && bounded(d.mult, 1, 2))))) return false;
-  S.startScore = g.startScore; S.cur = g.cur; S.turnStart = g.turnStart;
-  S.players = g.players.map(({ rem, scored, darts, legs }, i) => ({ name: 'Gracz ' + (i + 1), rem, scored, darts, legs }));
-  S.turn = g.turn.map(({ mult, num }) => ({ ...manualScore(mult, num), x: null, y: null }));
-  $('selPlayers').value = String(S.players.length); $('selStart').value = String(S.startScore);
+  if (!validGame(g)) return false;
+  applySnapshot(g);
+  const prev = g.previousTurn;
+  S.previousTurn = validGame(prev) && prev.startScore === g.startScore &&
+    prev.players.length === g.players.length && (prev.cur + 1) % g.players.length === g.cur ? prev : null;
+  syncPlayerFields();
   $('topTitle').textContent = S.startScore + ' · Double Out';
-  $('startHelp').textContent = 'Wznawiasz zapisaną grę. Jeśli grasz z kamerą, najpierw wyjmij lotki z tarczy.';
+  if (S.turn.length || S.players.some(p => p.darts > 0)) {
+    $('startHelp').textContent = 'Wznawiasz zapisaną grę. Jeśli grasz z kamerą, najpierw wyjmij lotki z tarczy.';
+  }
   recompute(false);
   return true;
 }
@@ -311,7 +350,10 @@ function restoreGame() {
 function newGame() {
   const n = Number($('selPlayers').value) || 1;
   S.startScore = Number($('selStart').value) || 501;
-  S.players = Array.from({ length: n }, (_, i) => ({ name: 'Gracz ' + (i + 1), rem: S.startScore, scored: 0, darts: 0, legs: 0 }));
+  S.players = Array.from({ length: n }, (_, i) => ({
+    name: cleanName($('name' + (i + 1)).value, i), rem: S.startScore, scored: 0, darts: 0, legs: 0, best: 0
+  }));
+  S.previousTurn = null;
   S.cur = 0;
   startTurn();
   $('topTitle').textContent = S.startScore + ' · Double Out';
@@ -375,9 +417,10 @@ function announce() {
   speechSynthesis.cancel(); speechSynthesis.speak(u);
 }
 function nextTurn() {
+  S.previousTurn = snapshotGame();
   const p = S.players[S.cur];
   const counted = turnPoints();
-  p.scored += counted; p.darts += S.turn.length || 3;
+  p.scored += counted; p.darts += S.turn.length || 3; p.best = Math.max(p.best, counted);
   if (S.bannerCls === 'win') {
     p.legs++;
     S.players.forEach(pl => pl.rem = S.startScore);
@@ -386,6 +429,66 @@ function nextTurn() {
   startTurn();
   saveGame();
   render();
+}
+
+function undoPreviousTurn() {
+  if (!S.previousTurn) return;
+  if (S.turn.length && !window.confirm('Cofnąć zatwierdzoną turę? Lotki wpisane w bieżącej turze zostaną odrzucone.')) return;
+  const previous = S.previousTurn;
+  S.previousTurn = null;
+  startTurn();
+  applySnapshot(previous);
+  closeKbd();
+  if (video.srcObject) { S.cameraNeedsClear = true; S.clearFrames = 0; }
+  recompute(false);
+}
+
+function threeDartAverage(p) {
+  return p.darts ? (p.scored / p.darts * 3).toFixed(1).replace('.', ',') : '–';
+}
+function readHistory() {
+  const matches = store.get(HISTORY_KEY, []);
+  if (!Array.isArray(matches)) return [];
+  return matches.filter(m => m && bounded(m.endedAt, 0, 8640000000000000) &&
+    [301, 501, 701].includes(m.startScore) && Array.isArray(m.players) && [1, 2].includes(m.players.length) &&
+    m.players.every(p => p && typeof p.name === 'string' && bounded(p.legs, 0) &&
+      bounded(p.scored, 0) && bounded(p.darts, 0) && bounded(p.best, 0, 180))).slice(0, HISTORY_LIMIT);
+}
+function renderHistory() {
+  const box = $('matchHistory');
+  const matches = readHistory();
+  box.textContent = '';
+  const title = document.createElement('h2'); title.textContent = 'Historia meczów'; box.appendChild(title);
+  const help = document.createElement('p');
+  help.textContent = matches.length ? 'Ostatnie 30 meczów na tym urządzeniu.' : 'Nie ma jeszcze zapisanych meczów.';
+  box.appendChild(help);
+  for (const match of matches) {
+    const row = document.createElement('div'); row.className = 'historyMatch';
+    const title = document.createElement('strong');
+    title.textContent = new Date(match.endedAt).toLocaleString('pl-PL') + ' · ' + match.startScore;
+    row.appendChild(title);
+    match.players.forEach((p, i) => {
+      const result = document.createElement('p');
+      result.textContent = cleanName(p.name, i) + ' · legi: ' + p.legs + ' · średnia z 3: ' +
+        threeDartAverage(p) + ' · najlepsza tura: ' + p.best;
+      row.appendChild(result);
+    });
+    box.appendChild(row);
+  }
+}
+function finishMatch() {
+  if (S.turn.length || !S.players.some(p => p.darts > 0)) return;
+  if (!window.confirm('Zakończyć mecz i zapisać jego wyniki na tym urządzeniu?')) return;
+  const result = { endedAt: Date.now(), startScore: S.startScore,
+    players: S.players.map(({ name, scored, darts, legs, best }) => ({ name, scored, darts, legs, best })) };
+  if (!store.set(HISTORY_KEY, [result, ...readHistory()].slice(0, HISTORY_LIMIT))) {
+    $('finishInfo').textContent = 'Nie udało się zapisać historii. Bieżący mecz nie został zakończony.';
+    return;
+  }
+  syncPlayerFields();
+  newGame();
+  renderHistory();
+  $('finishInfo').textContent = 'Mecz zapisany. Gra jest gotowa na nowy mecz.';
 }
 
 // ===== Widok =====
@@ -418,7 +521,12 @@ function render() {
     box.appendChild(el);
   }
   $('turnTotal').textContent = 'Tura: ' + turnPoints();
-  $('avg').textContent = 'Średnia 3 lotek: ' + (p.darts ? (p.scored / p.darts * 3).toFixed(1).replace('.', ',') : '–');
+  $('avg').textContent = 'Średnia 3 lotek: ' + threeDartAverage(p);
+  $('btnUndoTurn').hidden = !S.previousTurn;
+  const hasTurns = S.players.some(pl => pl.darts > 0);
+  $('btnFinishMatch').disabled = !!S.turn.length || !hasTurns;
+  $('finishInfo').textContent = S.turn.length ? 'Zatwierdź bieżącą turę przyciskiem „Następny”, żeby zapisać mecz.' :
+    (!hasTurns ? 'Rozegraj co najmniej jedną turę, żeby zapisać mecz.' : 'Zapis obejmuje zatwierdzone tury i wynik w legach.');
 }
 function setStatus(txt, cls) { const s = $('status'); s.textContent = txt; s.className = 'status ' + (cls || ''); }
 
@@ -700,12 +808,15 @@ function show(id) {
   (id === 'scrCam' ? $('camSlot2') : $('camSlot')).appendChild(camBox);
 }
 $('btnCam').addEventListener('click', () => show('scrCam'));
-$('btnSet').addEventListener('click', () => show('scrSet'));
+$('btnSet').addEventListener('click', () => { renderHistory(); show('scrSet'); });
 $('btnBack').addEventListener('click', () => show('scrGame'));
 $('btnBack2').addEventListener('click', () => show('scrGame'));
 $('btnAdd').addEventListener('click', () => openKbd(-1));
 $('btnUndo').addEventListener('click', () => removeDart(S.turn.length - 1));
 $('btnNext').addEventListener('click', nextTurn);
+$('btnUndoTurn').addEventListener('click', undoPreviousTurn);
+$('btnFinishMatch').addEventListener('click', finishMatch);
+$('selPlayers').addEventListener('change', () => { $('name2Row').hidden = $('selPlayers').value !== '2'; });
 $('btnNewGame').addEventListener('click', () => {
   const inProgress = S.turn.length > 0 || S.players.some(p => p.darts > 0 || p.legs > 0);
   if (inProgress && !window.confirm('Rozpocząć nową grę? Bieżące wyniki zostaną zastąpione.')) return;
