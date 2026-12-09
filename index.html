@@ -5,7 +5,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0E1311">
 <title>Dart AI</title>
-<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
 <style>
   :root { --bg:#0E1311; --panel:#18201C; --line:#26302B; --text:#F2F5F3; --muted:#9AA8A1; --green:#34D399; --red:#F0605D; --amber:#F5A524; }
   * { box-sizing: border-box; }
@@ -146,7 +145,7 @@
 <div class="overlay show" id="start">
   <div class="sheet" style="text-align:center">
     <h1>Dart AI</h1>
-    <p style="color:var(--muted);margin:0 0 8px">Ustaw telefon na statywie tak, żeby tylny aparat widział całą tarczę.</p>
+    <p id="startHelp" style="color:var(--muted);margin:0 0 8px">Ustaw telefon na statywie tak, żeby tylny aparat widział całą tarczę.</p>
     <div class="row">
       <button type="button" class="primary" id="btnStart">Graj z kamerą</button>
       <button type="button" id="btnStartManual">Graj bez kamery</button>
@@ -279,8 +278,35 @@ const S = {
   conf: store.get('dart.conf', 0.5),
   session: null, running: false,
   baseline: [], pending: [], lastDets: [], emptyCount: 0,
-  manualCal: null, editIdx: -1, mult: 1
+  manualCal: null, editIdx: -1, mult: 1,
+  cameraNeedsClear: false, clearFrames: 0
 };
+
+const GAME_KEY = 'dart.game.v1';
+function saveGame() {
+  const { startScore, players, cur, turnStart, turn } = S;
+  store.set(GAME_KEY, { startScore, players, cur, turnStart, turn: turn.map(({ mult, num }) => ({ mult, num })) });
+}
+function restoreGame() {
+  const g = store.get(GAME_KEY, null);
+  const bounded = (n, min, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(n) && n >= min && n <= max;
+  if (!g || ![301, 501, 701].includes(g.startScore) || !Array.isArray(g.players) ||
+      ![1, 2].includes(g.players.length) || !bounded(g.cur, 0, g.players.length - 1) ||
+      !bounded(g.turnStart, 2, g.startScore) || !Array.isArray(g.turn) || g.turn.length > 3 ||
+      !g.players.every((p, i) => p && bounded(p.rem, 0, g.startScore) && p.rem !== 1 &&
+        (i === g.cur || p.rem >= 2) && bounded(p.scored, 0) && bounded(p.darts, 0) && bounded(p.legs, 0)) ||
+      !g.turn.every(d => d && ((d.num === 0 && d.mult === 0) ||
+        (bounded(d.num, 1, 20) && bounded(d.mult, 1, 3)) ||
+        (d.num === 25 && bounded(d.mult, 1, 2))))) return false;
+  S.startScore = g.startScore; S.cur = g.cur; S.turnStart = g.turnStart;
+  S.players = g.players.map(({ rem, scored, darts, legs }, i) => ({ name: 'Gracz ' + (i + 1), rem, scored, darts, legs }));
+  S.turn = g.turn.map(({ mult, num }) => ({ ...manualScore(mult, num), x: null, y: null }));
+  $('selPlayers').value = String(S.players.length); $('selStart').value = String(S.startScore);
+  $('topTitle').textContent = S.startScore + ' · Double Out';
+  $('startHelp').textContent = 'Wznawiasz zapisaną grę. Jeśli grasz z kamerą, najpierw wyjmij lotki z tarczy.';
+  recompute(false);
+  return true;
+}
 
 function newGame() {
   const n = Number($('selPlayers').value) || 1;
@@ -289,6 +315,7 @@ function newGame() {
   S.cur = 0;
   startTurn();
   $('topTitle').textContent = S.startScore + ' · Double Out';
+  saveGame();
   render();
 }
 function startTurn() {
@@ -303,26 +330,36 @@ function applyDart(sc, pos) {
   S.turn.push({ ...sc, x: pos ? pos.x : null, y: pos ? pos.y : null });
   recompute();
 }
-function recompute() {
+function discardLaterDarts(first) {
+  for (const dart of S.turn.splice(first)) {
+    if (dart.x !== null) S.baseline.push({ x: dart.x, y: dart.y });
+  }
+}
+function recompute(speak = true) {
   const p = S.players[S.cur];
   let rem = S.turnStart; S.turnOver = false; S.banner = ''; S.bannerCls = '';
   for (let i = 0; i < S.turn.length; i++) {
     const d = S.turn[i];
     const next = rem - d.pts;
     if (next < 0 || next === 1 || (next === 0 && d.mult !== 2)) {
-      S.turn.splice(i + 1);
+      discardLaterDarts(i + 1);
       S.turnOver = true; S.banner = 'Fura! (bust)'; S.bannerCls = 'bust'; rem = S.turnStart; break;
     }
     rem = next;
     if (rem === 0) {
-      S.turn.splice(i + 1);
+      discardLaterDarts(i + 1);
       S.turnOver = true; S.banner = 'Leg wygrany!'; S.bannerCls = 'win'; break;
     }
   }
-  if (!S.turnOver && S.turn.length === 3) { S.turnOver = true; S.banner = 'Wyjmij lotki'; S.bannerCls = 'pull'; }
+  if (!S.turnOver && S.turn.length === 3) {
+    S.turnOver = true;
+    S.banner = S.turn.some(d => d.x !== null) ? 'Wyjmij lotki' : 'Naciśnij „Następny”';
+    S.bannerCls = 'pull';
+  }
   p.rem = rem;
+  saveGame();
   render();
-  if (S.turnOver) announce();
+  if (speak && S.turnOver) announce();
 }
 function turnPoints() {
   return S.bannerCls === 'bust' ? 0 : S.turn.reduce((sum, dart) => sum + dart.pts, 0);
@@ -347,6 +384,7 @@ function nextTurn() {
   }
   S.cur = (S.cur + 1) % S.players.length;
   startTurn();
+  saveGame();
   render();
 }
 
@@ -387,10 +425,23 @@ function setStatus(txt, cls) { const s = $('status'); s.textContent = txt; s.cla
 // ===== Klawiatura =====
 function openKbd(idx) { S.editIdx = idx; $('kDel').style.display = idx >= 0 ? '' : 'none'; $('kbd').classList.add('show'); }
 function closeKbd() { $('kbd').classList.remove('show'); }
+function removeDart(idx) {
+  const dart = S.turn[idx];
+  if (!dart) return;
+  // Nie naliczaj ponownie usuniętej lotki, dopóki tkwi w tarczy.
+  if (dart.x !== null) S.baseline.push({ x: dart.x, y: dart.y });
+  S.turn.splice(idx, 1);
+  recompute();
+}
 function kbdPick(num) {
   const sc = manualScore(num === 0 ? 0 : S.mult, num);
-  if (S.editIdx >= 0) { S.turn[S.editIdx] = { ...sc, x: null, y: null }; recompute(); }
-  else applyDart(sc, null);
+  if (S.editIdx >= 0) {
+    const dart = S.turn[S.editIdx];
+    if (dart) {
+      S.turn[S.editIdx] = { ...dart, ...sc };
+      recompute();
+    }
+  } else applyDart(sc, null);
   closeKbd();
 }
 (function buildKeys() {
@@ -405,7 +456,7 @@ function kbdPick(num) {
   }));
   $('k25').addEventListener('click', () => kbdPick(25));
   $('k0').addEventListener('click', () => kbdPick(0));
-  $('kDel').addEventListener('click', () => { if (S.editIdx >= 0) { S.turn.splice(S.editIdx, 1); recompute(); } closeKbd(); });
+  $('kDel').addEventListener('click', () => { if (S.editIdx >= 0) removeDart(S.editIdx); closeKbd(); });
   $('kClose').addEventListener('click', closeKbd);
 })();
 
@@ -489,9 +540,25 @@ function idb() {
 async function idbPut(key, val) { const db = await idb(); return new Promise((res, rej) => { const t = db.transaction('files', 'readwrite'); t.objectStore('files').put(val, key); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
 async function idbGet(key) { const db = await idb(); return new Promise((res, rej) => { const t = db.transaction('files', 'readonly'); const q = t.objectStore('files').get(key); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); }
 
+const ORT_PATH = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+let ortLoading;
+function loadOrt() {
+  if (window.ort) return Promise.resolve(window.ort);
+  if (!ortLoading) {
+    ortLoading = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = ORT_PATH + 'ort.min.js';
+      const fail = () => { script.remove(); reject(new Error('Nie udało się pobrać biblioteki ONNX. Sprawdź połączenie.')); };
+      script.onload = () => window.ort ? resolve(window.ort) : fail();
+      script.onerror = fail;
+      document.head.appendChild(script);
+    }).catch(err => { ortLoading = null; throw err; });
+  }
+  return ortLoading;
+}
 async function loadModel(buf) {
-  if (typeof ort === 'undefined') throw new Error('Nie wczytano biblioteki ONNX (brak internetu?)');
-  ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+  const ort = await loadOrt();
+  ort.env.wasm.wasmPaths = ORT_PATH;
   ort.env.wasm.numThreads = 1;
   S.session = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
   const mb = (buf.byteLength / 1048576).toFixed(1);
@@ -507,7 +574,7 @@ async function infer() {
   for (let i = 0; i < N; i++) {
     data[i] = px[i * 4] / 255; data[i + N] = px[i * 4 + 1] / 255; data[i + 2 * N] = px[i * 4 + 2] / 255;
   }
-  const input = new ort.Tensor('float32', data, [1, 3, MODEL_SIZE, MODEL_SIZE]);
+  const input = new window.ort.Tensor('float32', data, [1, 3, MODEL_SIZE, MODEL_SIZE]);
   const out = await S.session.run({ [S.session.inputNames[0]]: input });
   const t = out[S.session.outputNames[0]];
   const [, ch, n] = t.dims;
@@ -548,9 +615,16 @@ function handleDarts(dets) {
     const [x, y] = applyH(S.H, d.vx, d.vy); return { x, y };
   }).filter(d => Math.hypot(d.x - 0.5, d.y - 0.5) < 0.5);
   S.lastDets = darts;
+  if (S.cameraNeedsClear) {
+    S.clearFrames = darts.length === 0 ? S.clearFrames + 1 : 0;
+    if (S.clearFrames >= 2) S.cameraNeedsClear = false;
+    else return;
+  }
   const near = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) < NEAR;
 
   if (S.turnOver) {
+    // Sam obraz pustej tarczy nie powinien zatwierdzać ręcznie wpisanych wyników.
+    if (!S.turn.some(d => d.x !== null)) return;
     // Czekamy na wyjęcie lotek: 2 klatki bez lotek = następna tura.
     S.emptyCount = darts.length === 0 ? S.emptyCount + 1 : 0;
     if (S.emptyCount >= 2) nextTurn();
@@ -586,7 +660,8 @@ async function loop() {
           else setStatus('AI: szukam tarczy – ustaw telefon albo skalibruj ręcznie', 'warn');
         } else {
           handleDarts(dets);
-          setStatus('AI aktywne · ' + Math.round(performance.now() - t0) + ' ms na klatkę', 'ok');
+          if (S.cameraNeedsClear) setStatus('Wyjmij lotki z tarczy, aby włączyć liczenie kamerą.', 'warn');
+          else setStatus('AI aktywne · ' + Math.round(performance.now() - t0) + ' ms na klatkę', 'ok');
         }
         drawOverlay(dets);
       } else {
@@ -629,9 +704,13 @@ $('btnSet').addEventListener('click', () => show('scrSet'));
 $('btnBack').addEventListener('click', () => show('scrGame'));
 $('btnBack2').addEventListener('click', () => show('scrGame'));
 $('btnAdd').addEventListener('click', () => openKbd(-1));
-$('btnUndo').addEventListener('click', () => { if (S.turn.length) { S.turn.pop(); recompute(); } });
+$('btnUndo').addEventListener('click', () => removeDart(S.turn.length - 1));
 $('btnNext').addEventListener('click', nextTurn);
-$('btnNewGame').addEventListener('click', () => { newGame(); show('scrGame'); });
+$('btnNewGame').addEventListener('click', () => {
+  const inProgress = S.turn.length > 0 || S.players.some(p => p.darts > 0 || p.legs > 0);
+  if (inProgress && !window.confirm('Rozpocząć nową grę? Bieżące wyniki zostaną zastąpione.')) return;
+  newGame(); show('scrGame');
+});
 $('selVoice').value = S.voice ? '1' : '0';
 $('selVoice').addEventListener('change', e => { S.voice = e.target.value === '1'; store.set('dart.voice', S.voice); });
 $('confIn').value = S.conf;
@@ -680,6 +759,7 @@ async function enableCamera() {
     return;
   }
   $('cameraStatus').textContent = 'Kamera włączona.';
+  S.cameraNeedsClear = true; S.clearFrames = 0;
   try {
     if (!S.session) {
       const buf = await idbGet('model');
@@ -697,7 +777,7 @@ $('btnStartManual').addEventListener('click', () => {
   setStatus('Tryb ręczny. Kamerę możesz włączyć w zakładce Kamera.', 'ok');
 });
 
-newGame();
+if (!restoreGame()) newGame();
 </script>
 </body>
 </html>
