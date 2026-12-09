@@ -96,9 +96,11 @@
   <div id="camSlot2"></div>
   <button type="button" id="btnEnableCamera">Włącz kamerę</button>
   <p id="cameraStatus" role="status"></p>
+  <button type="button" id="btnBoardReady" hidden>Tarcza jest pusta</button>
   <div class="panel">
     <h2>Kalibracja</h2>
-    <p id="calText">Automatyczna: AI szuka 4 punktów na tarczy. Ręczna: dotknij kolejno 4 punktów na podglądzie.</p>
+    <p id="calText">Automatyczna: AI szuka punktów tarczy. Ręczna: dotknij kolejno czterech punktów na podglądzie.</p>
+    <p>Pudła poza polem punktowym wpisuj ręcznie.</p>
     <div class="row">
       <button type="button" class="primary" id="btnAutoCal">Kalibruj AI</button>
       <button type="button" id="btnManCal">Kalibruj ręcznie</button>
@@ -284,7 +286,7 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
 };
 const S = {
-  H: store.get('dart.H', null),          // wideo px -> tarcza (0..1)
+  H: null, scanFrame: 0, calibrationEpoch: 0, // wideo px -> tarcza (0..1)
   players: [], cur: 0, startScore: 501,
   turn: [], turnStart: 501, turnOver: false, banner: '', bannerCls: '',
   voice: store.get('dart.voice', true),
@@ -586,11 +588,36 @@ async function startCamera() {
     video.srcObject = null;
     throw err;
   }
+  syncCameraSize();
+}
+const CAL_KEY = 'dart.calibration.v2';
+function resetCalibration() {
+  S.calibrationEpoch++;
+  S.H = null; S.scanFrame = 0;
+  S.cameraNeedsClear = true; S.clearFrames = 0; S.pending = []; S.baseline = []; S.lastDets = [];
+  $('btnBoardReady').hidden = true;
+}
+function syncCameraSize() {
+  if (overlay.width === video.videoWidth && overlay.height === video.videoHeight) return;
   overlay.width = video.videoWidth; overlay.height = video.videoHeight;
+  resetCalibration();
+  S.manualCal = null;
+  const saved = store.get(CAL_KEY, null);
+  if (saved && saved.width === overlay.width && saved.height === overlay.height &&
+      Array.isArray(saved.H) && saved.H.length === 9 && saved.H.every(Number.isFinite) &&
+      validCalibration(saved.H, overlay.width, overlay.height)) S.H = saved.H;
+}
+function saveCalibration(H) {
+  S.H = H;
+  store.set(CAL_KEY, { H, width: overlay.width, height: overlay.height });
 }
 function cropRect() {
   const vw = video.videoWidth, vh = video.videoHeight;
-  if (!S.H) { const s = Math.min(vw, vh); return { x: (vw - s) / 2, y: (vh - s) / 2, s }; }
+  if (!S.H) {
+    // Zacznij od ostrego kadru centralnego, ale w razie potrzeby zobacz całą klatkę.
+    const s = S.scanFrame++ % 2 === 0 ? Math.min(vw, vh) : Math.max(vw, vh);
+    return { x: (vw - s) / 2, y: (vh - s) / 2, s };
+  }
   const Hi = invH(S.H);
   let minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
   for (let i = 0; i < 36; i++) {
@@ -673,12 +700,15 @@ async function loadModel(buf) {
   $('modelInfo').textContent = 'Model wczytany (' + mb + ' MB).';
 }
 
+const modelPixels = new Float32Array(3 * MODEL_SIZE * MODEL_SIZE);
 async function infer() {
   const cr = cropRect();
-  wctx.drawImage(video, cr.x, cr.y, cr.s, cr.s, 0, 0, MODEL_SIZE, MODEL_SIZE);
+  const scale = MODEL_SIZE / cr.s;
+  wctx.fillStyle = '#727272'; wctx.fillRect(0, 0, MODEL_SIZE, MODEL_SIZE);
+  wctx.drawImage(video, -cr.x * scale, -cr.y * scale, video.videoWidth * scale, video.videoHeight * scale);
   const px = wctx.getImageData(0, 0, MODEL_SIZE, MODEL_SIZE).data;
   const N = MODEL_SIZE * MODEL_SIZE;
-  const data = new Float32Array(3 * N);
+  const data = modelPixels;
   for (let i = 0; i < N; i++) {
     data[i] = px[i * 4] / 255; data[i + N] = px[i * 4 + 1] / 255; data[i + 2 * N] = px[i * 4 + 2] / 255;
   }
@@ -704,14 +734,47 @@ async function infer() {
   return keep.map(k => ({ cls: CLASS_NAMES[k.c] || String(k.c), conf: k.conf, vx: cr.x + k.x * sc, vy: cr.y + k.y * sc }));
 }
 
-function calibrateFrom(dets) {
+function validCalibration(H, width, height) {
+  if (!H || !width || !height) return false;
+  const inverse = invH(H);
+  const a = R.dblOut;
+  const corners = [[.5-a,.5-a],[.5+a,.5-a],[.5+a,.5+a],[.5-a,.5+a]];
+  const denominators = corners.map(([x,y]) => inverse[6]*x + inverse[7]*y + inverse[8]);
+  if (!denominators.every(Number.isFinite) ||
+      !(denominators.every(w => w > 0) || denominators.every(w => w < 0))) return false;
+  const pts = MANUAL_ORDER.map(n => applyH(inverse, ...calRef(n)));
+  const center = applyH(inverse, .5, .5);
+  if (![...pts, center].every(([x,y]) => Number.isFinite(x) && Number.isFinite(y) &&
+      x > -width*.03 && x < width*1.03 && y > -height*.03 && y < height*1.03)) return false;
+  const cross = (a,b,c) => (b[0]-a[0])*(c[1]-b[1])-(b[1]-a[1])*(c[0]-b[0]);
+  return pts.every((p,i) => cross(p,pts[(i+1)%4],pts[(i+2)%4]) > width*height*.008);
+}
+function calibrationCandidates(dets) {
   const best = {};
-  dets.forEach(d => { if (CAL_ANGLE[d.cls] !== undefined && d.conf >= 0.5 && (!best[d.cls] || best[d.cls].conf < d.conf)) best[d.cls] = d; });
-  const names = Object.keys(best);
-  if (names.length < 4) return false;
+  for (const d of dets) {
+    if (!Object.hasOwn(CAL_ANGLE, d.cls) || !Number.isFinite(d.vx) || !Number.isFinite(d.vy)) continue;
+    const min = MANUAL_ORDER.includes(d.cls) ? .35 : .55;
+    if (d.conf >= min && (!best[d.cls] || best[d.cls].conf < d.conf)) best[d.cls] = d;
+  }
+  return best;
+}
+function calibrateFrom(best) {
+  const primary = MANUAL_ORDER.filter(n => best[n]);
+  const extra = ['9', '15'].filter(n => best[n]);
+  // Cztery właściwe punkty są pewniejsze niż dopasowanie wszystkim punktom naraz.
+  const strong = primary.length === 4 && primary.every(n => best[n].conf >= .50);
+  const names = strong ? primary : primary.concat(extra);
+  if (primary.length < 3 || names.length < 4 || (primary.length < 4 && extra.length < 2)) return false;
   const H = homography(names.map(n => [best[n].vx, best[n].vy]), names.map(calRef));
-  if (!H) return false;
-  S.H = H; store.set('dart.H', H);
+  if (!validCalibration(H, overlay.width, overlay.height)) return false;
+  const fits = n => {
+    const [x,y] = applyH(H, best[n].vx, best[n].vy), [u,v] = calRef(n);
+    return Math.hypot(x-u,y-v) < .022;
+  };
+  if (!names.every(fits)) return false;
+  // Słaby punkt bez żadnego dodatkowego potwierdzenia może przekręcić całą siatkę.
+  if (!strong && extra.length === 0 && primary.some(n => best[n].conf < .45)) return false;
+  saveCalibration(H);
   return true;
 }
 
@@ -721,10 +784,12 @@ function handleDarts(dets) {
   if (!S.H) return;
   const darts = dets.filter(d => d.cls === 'dart' && d.conf >= S.conf).map(d => {
     const [x, y] = applyH(S.H, d.vx, d.vy); return { x, y };
-  }).filter(d => Math.hypot(d.x - 0.5, d.y - 0.5) < 0.5);
+  }).filter(d => Math.hypot(d.x - 0.5, d.y - 0.5) <= R.dblOut);
+  // Poza polem punktowym model często bierze cyfry i krawędzie za groty.
   S.lastDets = darts;
   if (S.cameraNeedsClear) {
     S.clearFrames = darts.length === 0 ? S.clearFrames + 1 : 0;
+    $('btnBoardReady').hidden = darts.length === 0;
     if (S.clearFrames >= 2) S.cameraNeedsClear = false;
     else return;
   }
@@ -742,13 +807,17 @@ function handleDarts(dets) {
   S.baseline = S.baseline.filter(b => darts.some(d => near(b, d)));
   const known = d => S.baseline.some(b => near(b, d)) || S.turn.some(t => t.x !== null && near(t, d));
   const fresh = darts.filter(d => !known(d));
-  const stillPending = [];
+  const stillPending = [], used = new Set();
   for (const f of fresh) {
-    const prev = S.pending.find(p => near(p, f));
+    // W tej klatce wcześniejszy kandydat mógł już zostać doliczony.
+    if (known(f)) continue;
+    const score = scoreAt(f.x, f.y);
+    const prev = S.pending.find(p => !used.has(p) && near(p, f) && p.label === score.label);
     if (prev && S.turn.length < 3) {
-      applyDart(scoreAt(f.x, f.y), f);
+      used.add(prev);
+      applyDart(score, f);
       if (S.turnOver) break;
-    } else stillPending.push(f);
+    } else stillPending.push({ ...f, label: score.label });
   }
   S.pending = stillPending;
 }
@@ -758,17 +827,31 @@ async function loop() {
   S.running = true;
   while (true) {
     try {
-      if (S.session && video.readyState >= 2) {
+      if (video.readyState >= 2) syncCameraSize();
+      if (S.manualCal) {
+        setStatus('Kalibracja ręczna…', 'warn');
+      } else if (S.session && video.readyState >= 2) {
         const t0 = performance.now();
+        const epoch = S.calibrationEpoch;
         const dets = await infer();
-        if (S.manualCal) {
-          setStatus('Kalibracja ręczna…', 'warn');
-        } else if (!S.H) {
-          if (calibrateFrom(dets)) setStatus('Skalibrowano automatycznie', 'ok');
-          else setStatus('AI: szukam tarczy – ustaw telefon albo skalibruj ręcznie', 'warn');
+        if (S.manualCal || epoch !== S.calibrationEpoch) {
+          await new Promise(r => setTimeout(r, 150));
+          continue;
+        }
+        if (!S.H) {
+          const points = calibrationCandidates(dets);
+          const found = MANUAL_ORDER.filter(n => points[n]).length;
+          if (calibrateFrom(points)) {
+            $('calText').textContent = 'Kalibracja gotowa. Sprawdź, czy zielona siatka pokrywa się z tarczą.';
+            setStatus('Skalibrowano automatycznie', 'ok');
+          } else {
+            const msg = 'Punkty tarczy: ' + found + '/4. Pokaż całą tarczę lub wybierz kalibrację ręczną.';
+            $('calText').textContent = msg;
+            setStatus(msg, 'warn');
+          }
         } else {
           handleDarts(dets);
-          if (S.cameraNeedsClear) setStatus('Wyjmij lotki z tarczy, aby włączyć liczenie kamerą.', 'warn');
+          if (S.cameraNeedsClear) setStatus('Wyjmij lotki. Jeśli tarcza jest pusta, potwierdź to w zakładce Kamera.', 'warn');
           else setStatus('AI aktywne · ' + Math.round(performance.now() - t0) + ' ms na klatkę', 'ok');
         }
         drawOverlay(dets);
@@ -796,8 +879,10 @@ overlay.addEventListener('click', ev => {
   else {
     const H = homography(S.manualCal.pts, MANUAL_ORDER.map(calRef));
     S.manualCal = null;
-    if (H) { S.H = H; store.set('dart.H', H); $('calText').textContent = 'Gotowe. Zielona siatka powinna pokrywać się z tarczą.'; }
-    else $('calText').textContent = 'Nie udało się. Spróbuj jeszcze raz.';
+    if (validCalibration(H, overlay.width, overlay.height)) {
+      saveCalibration(H);
+      $('calText').textContent = 'Gotowe. Zielona siatka powinna pokrywać się z tarczą.';
+    } else $('calText').textContent = 'Punkty nie tworzą poprawnej siatki. Spróbuj ponownie, od góry zgodnie z kolejnością.';
   }
   drawOverlay([]);
 });
@@ -828,10 +913,15 @@ $('confIn').value = S.conf;
 $('confIn').addEventListener('change', e => { S.conf = Number(e.target.value) || 0.5; store.set('dart.conf', S.conf); });
 $('btnAutoCal').addEventListener('click', () => {
   if (!S.session) { $('calText').textContent = 'Najpierw wgraj model AI w Ustawieniach.'; return; }
-  S.H = null; store.set('dart.H', null);
+  resetCalibration(); S.manualCal = null; store.set(CAL_KEY, null);
   $('calText').textContent = 'Szukam punktów… Wyjmij lotki z tarczy.';
 });
 $('btnManCal').addEventListener('click', () => {
+  if (!video.srcObject || video.readyState < 2) {
+    $('calText').textContent = 'Najpierw włącz kamerę i poczekaj na podgląd.';
+    return;
+  }
+  resetCalibration(); store.set(CAL_KEY, null);
   S.manualCal = { pts: [] };
   $('calText').textContent = 'Punkt 1 z 4: ' + MANUAL_HELP['20'] + ', zewnętrzna krawędź pola podwójnego.';
 });
@@ -881,6 +971,13 @@ async function enableCamera() {
   }
   loop();
 }
+$('btnBoardReady').addEventListener('click', () => {
+  if (!S.H || !S.cameraNeedsClear || !S.lastDets.length) return;
+  S.baseline = S.lastDets.map(({ x, y }) => ({ x, y }));
+  S.pending = []; S.cameraNeedsClear = false; S.clearFrames = 0;
+  $('btnBoardReady').hidden = true;
+  setStatus('Tarcza gotowa. Pudła poza polem punktowym wpisuj ręcznie.', 'ok');
+});
 $('btnEnableCamera').addEventListener('click', enableCamera);
 $('btnStart').addEventListener('click', () => { beginGame(); return enableCamera(); });
 $('btnStartManual').addEventListener('click', () => {
