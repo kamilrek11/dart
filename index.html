@@ -88,6 +88,8 @@
 <!-- KAMERA / KALIBRACJA -->
 <section class="screen" id="scrCam">
   <div id="camSlot2"></div>
+  <button type="button" id="btnEnableCamera">Włącz kamerę</button>
+  <p id="cameraStatus" role="status"></p>
   <div class="panel">
     <h2>Kalibracja</h2>
     <p id="calText">Automatyczna: AI szuka 4 punktów na tarczy. Ręczna: dotknij kolejno 4 punktów na podglądzie.</p>
@@ -145,7 +147,10 @@
   <div class="sheet" style="text-align:center">
     <h1>Dart AI</h1>
     <p style="color:var(--muted);margin:0 0 8px">Ustaw telefon na statywie tak, żeby tylny aparat widział całą tarczę.</p>
-    <button type="button" class="primary" id="btnStart">Start</button>
+    <div class="row">
+      <button type="button" class="primary" id="btnStart">Graj z kamerą</button>
+      <button type="button" id="btnStartManual">Graj bez kamery</button>
+    </div>
   </div>
 </div>
 
@@ -301,20 +306,30 @@ function applyDart(sc, pos) {
 function recompute() {
   const p = S.players[S.cur];
   let rem = S.turnStart; S.turnOver = false; S.banner = ''; S.bannerCls = '';
-  for (const d of S.turn) {
+  for (let i = 0; i < S.turn.length; i++) {
+    const d = S.turn[i];
     const next = rem - d.pts;
-    if (next < 0 || next === 1 || (next === 0 && d.mult !== 2)) { S.turnOver = true; S.banner = 'Fura! (bust)'; S.bannerCls = 'bust'; rem = S.turnStart; break; }
+    if (next < 0 || next === 1 || (next === 0 && d.mult !== 2)) {
+      S.turn.splice(i + 1);
+      S.turnOver = true; S.banner = 'Fura! (bust)'; S.bannerCls = 'bust'; rem = S.turnStart; break;
+    }
     rem = next;
-    if (rem === 0) { S.turnOver = true; S.banner = 'Leg wygrany!'; S.bannerCls = 'win'; break; }
+    if (rem === 0) {
+      S.turn.splice(i + 1);
+      S.turnOver = true; S.banner = 'Leg wygrany!'; S.bannerCls = 'win'; break;
+    }
   }
   if (!S.turnOver && S.turn.length === 3) { S.turnOver = true; S.banner = 'Wyjmij lotki'; S.bannerCls = 'pull'; }
   p.rem = rem;
   render();
   if (S.turnOver) announce();
 }
+function turnPoints() {
+  return S.bannerCls === 'bust' ? 0 : S.turn.reduce((sum, dart) => sum + dart.pts, 0);
+}
 function announce() {
   if (!S.voice || !('speechSynthesis' in window)) return;
-  const total = S.turn.reduce((a, d) => a + d.pts, 0);
+  const total = turnPoints();
   let txt;
   if (S.bannerCls === 'bust') txt = 'Fura';
   else if (S.bannerCls === 'win') txt = 'Leg wygrany';
@@ -324,7 +339,7 @@ function announce() {
 }
 function nextTurn() {
   const p = S.players[S.cur];
-  const counted = S.bannerCls === 'bust' ? 0 : S.turn.reduce((a, d) => a + d.pts, 0);
+  const counted = turnPoints();
   p.scored += counted; p.darts += S.turn.length || 3;
   if (S.bannerCls === 'win') {
     p.legs++;
@@ -364,7 +379,7 @@ function render() {
     el.addEventListener('click', () => openKbd(d ? i : -1));
     box.appendChild(el);
   }
-  $('turnTotal').textContent = 'Tura: ' + S.turn.reduce((a, d) => a + d.pts, 0);
+  $('turnTotal').textContent = 'Tura: ' + turnPoints();
   $('avg').textContent = 'Średnia 3 lotek: ' + (p.darts ? (p.scored / p.darts * 3).toFixed(1).replace('.', ',') : '–');
 }
 function setStatus(txt, cls) { const s = $('status'); s.textContent = txt; s.className = 'status ' + (cls || ''); }
@@ -406,7 +421,12 @@ const wctx = work.getContext('2d', { willReadFrequently: true });
 async function startCamera() {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
   video.srcObject = stream;
-  await video.play();
+  try { await video.play(); }
+  catch (err) {
+    stream.getTracks().forEach(track => track.stop());
+    video.srcObject = null;
+    throw err;
+  }
   overlay.width = video.videoWidth; overlay.height = video.videoHeight;
 }
 function cropRect() {
@@ -640,17 +660,41 @@ let wakeLock = null;
 async function keepAwake() { try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(); });
 
-$('btnStart').addEventListener('click', async () => {
+function beginGame() {
   $('start').classList.remove('show');
   if ('speechSynthesis' in window) speechSynthesis.speak(new SpeechSynthesisUtterance(''));
   keepAwake();
   show('scrGame');
-  try { await startCamera(); } catch (e) { setStatus('Brak dostępu do aparatu: ' + e.message, 'err'); }
+}
+async function enableCamera() {
+  const button = $('btnEnableCamera');
+  if (button.disabled || video.srcObject) return;
+  button.disabled = true;
+  $('cameraStatus').textContent = 'Włączam kamerę…';
   try {
-    const buf = await idbGet('model');
-    if (buf) await loadModel(buf);
-  } catch (e) { setStatus('Nie wczytano modelu: ' + e.message, 'err'); }
+    await startCamera();
+  } catch (e) {
+    $('cameraStatus').textContent = 'Nie udało się włączyć kamery. Sprawdź uprawnienia i spróbuj ponownie.';
+    setStatus('Kamera niedostępna. Możesz wpisywać wyniki ręcznie.', 'warn');
+    button.disabled = false;
+    return;
+  }
+  $('cameraStatus').textContent = 'Kamera włączona.';
+  try {
+    if (!S.session) {
+      const buf = await idbGet('model');
+      if (buf) await loadModel(buf);
+    }
+  } catch (e) {
+    $('cameraStatus').textContent = 'Kamera włączona. Nie wczytano modelu AI.';
+  }
   loop();
+}
+$('btnEnableCamera').addEventListener('click', enableCamera);
+$('btnStart').addEventListener('click', () => { beginGame(); return enableCamera(); });
+$('btnStartManual').addEventListener('click', () => {
+  beginGame();
+  setStatus('Tryb ręczny. Kamerę możesz włączyć w zakładce Kamera.', 'ok');
 });
 
 newGame();
